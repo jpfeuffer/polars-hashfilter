@@ -5,6 +5,7 @@ A Polars plugin exposing `PlHashSet` for efficient filtering with persistent set
 ## Features
 
 - **Shared `StringHashSet`**: A Python-accessible wrapper around Polars' `PlHashSet<String>` that shares the set between Python and Rust. Each distinct input string is copied into owned Rust storage; duplicates do not allocate another string.
+- **Compact key sets**: `BinaryHashSet` (exact, key bytes in a paged arena) and `Hash128Set` (xxh3-128 hashes) accept one or more key columns of any dtype and use ~22-34 B/key instead of ~48 B/key at 100M keys (see [Compact key sets](#compact-key-sets-for-multi-column-uniqueness))
 - **Persistent filtering**: Use the same hashset across multiple LazyFrames for deduplication
 - **Streaming compatible**: All expressions work in streaming mode with `engine="streaming"`
 - **Seven filtering/update expressions**:
@@ -238,6 +239,99 @@ The sink runs even if validation returns `True`; `collect_all` is not a
 transaction or a conditional publication mechanism. Use a staged output path
 and publish it only after successful validation in production code.
 
+### Compact key sets for multi-column uniqueness
+
+`BinaryHashSet` and `Hash128Set` are drop-in alternatives to `StringHashSet`
+for `update_bool`, `update`, `is_in_hashset`, `not_in_hashset` and
+`not_in_and_update_rowwise` (an alias of `update_bool` for these sets). They
+accept a single column or a list of columns/expressions of **any dtype**
+(including structs, lists, decimals and temporal types):
+
+```python
+import polars as pl
+from polars_hashfilter import Hash128Set, update_bool
+
+def build_validation(lf: pl.LazyFrame, n_rows_hint: int) -> pl.LazyFrame:
+    seen = Hash128Set.with_capacity(n_rows_hint)  # avoid rehashing huge tables
+    keys = [pl.col("sample_id"), pl.col("value").fill_nan(None)]
+    return lf.select((~update_bool(keys, seen)).any().alias("has_duplicates"))
+
+# Or raise at the first duplicate inside an existing per-batch validator:
+seen = Hash128Set()
+
+def validate(df: pl.DataFrame) -> pl.DataFrame:
+    if not df.select(update_bool(["sample_id", "value"], seen).all()).item():
+        raise ValueError("duplicate key")
+    return df
+
+lf = pl.scan_parquet("input.parquet").map_batches(validate)
+```
+
+| | `StringHashSet` | `BinaryHashSet` | `Hash128Set` |
+|---|---|---|---|
+| Key columns | one String column | one or more, any dtype | one or more, any dtype |
+| Stored per key | owned `String` (24 B header + heap) | key bytes in 4 KiB-1 MiB arena pages + 8 B slot | 16 B hash |
+| Exact | yes | yes | no: false positives with probability ~n²/2¹²⁹ |
+| Nulls | always ignored | `nulls="equal"` (default) or `"ignore"` | `nulls="equal"` (default) or `"ignore"` |
+| `with_capacity` / `memory_usage()` | yes / no | yes / yes | yes / yes |
+
+**Key encoding.** A single String, Binary or Null column is used as raw bytes
+(so `"x"` and `b"x"` are the same key). Every other input — non-binary dtypes
+and all multi-column keys — is row-encoded with Polars' unordered row encoding,
+which encodes column boundaries and nulls, so `("ab", "c")` and `("a", "bc")`
+are different keys. Row encodings and therefore hashes are process-local
+implementation details: do not persist them or compare them across Polars
+versions.
+
+**Equality rules** (who handles what):
+
+| Rule | Handled by |
+|---|---|
+| null == null | plugin, with the default `nulls="equal"` (a null key, or a null in any key column, is an ordinary key value; one null is new, the next is a duplicate) |
+| skip rows with nulls | plugin, with `nulls="ignore"`: a row whose key columns contain a top-level null returns null and is not inserted (nulls *inside* a struct key are still part of the key) |
+| -0.0 == +0.0, NaN == NaN | plugin (row encoding canonicalises floats); applies to every input except a single String/Binary column, which has no floats |
+| NaN == null | **caller**: apply `pl.col(c).fill_nan(None)` to float key columns |
+
+**False positives (`Hash128Set` only).** Two distinct keys collide with
+probability 2⁻¹²⁸, so the chance of any spurious duplicate among `n` distinct
+keys is ≈ n²/2¹²⁹: ≈ 1.5e-23 for 1e8 keys and ≈ 1.5e-19 for 1e10 keys. A
+collision can only report a false *duplicate*, never miss a real one. Use
+`BinaryHashSet` when an exact answer is required regardless of probability.
+
+**Ordering.** Sets are thread-safe (`RwLock`) and Polars may evaluate morsels of
+one query in parallel and out of order; which occurrence of a duplicate key
+reports `True` is not deterministic for lazy/streaming queries, but exactly one
+does. Uniqueness checks (`any`/`all`, counts) are deterministic.
+`StringHashSet`-only operations (`not_in_and_update`, `update_chain`) raise
+`TypeError` for compact sets; the lifetime, persistence and `collect_all` notes
+above apply unchanged.
+
+**Measured memory.** Run `.venv/bin/python benchmarks/key_set_memory.py` after a
+release build. Each fresh process inserts `rows` distinct keys `"key-" + str(i)`
+(5-13 bytes; `int_string` adds the Int64 `i` as a second key column) in 1M-row
+chunks into a set created with `with_capacity(rows)`, and reports resident
+memory growth per key (`steady` after inserts, `peak` including chunk buffers)
+and `memory_usage()` per key. Single run, macOS arm64, CPython 3.14, Polars 2.1.0:
+
+| Keys | Rows | `StringHashSet` steady / peak | `BinaryHashSet` steady / peak / `memory_usage` | `Hash128Set` steady / peak / `memory_usage` |
+|---|---:|---:|---:|---:|
+| string | 10M | 56.5 / 58.9 | 24.5 / 27.3 / 26.0 | 27.0 / 31.0 / 28.5 |
+| string | 50M | 48.5 / 48.8 | 22.6 / 23.2 / 23.9 | 21.7 / 22.3 / 22.8 |
+| string | 100M | 48.4 / 48.5 | 22.8 / 23.0 / 24.0 | 21.6 / 21.9 / 22.8 |
+| int + string | 10M | n/a | 40.2 / 42.6 / 36.1 | 32.7 / 36.7 / 28.5 |
+| int + string | 50M | n/a | 34.4 / 34.7 / 33.9 | 23.1 / 23.9 / 22.8 |
+| int + string | 100M | n/a | 33.6 / 33.8 / 34.0 | 22.4 / 22.7 / 22.8 |
+
+Values are bytes per key. `Hash128Set` is independent of key length (16 B plus
+hash-table slack from power-of-two bucket counts: 17 B/bucket at 57-87% load);
+`BinaryHashSet` grows with the encoded key length (here 6-14 B for a string,
+~24 B for the row-encoded int+string pair). Without `with_capacity`, the table
+doubles as it grows and temporarily holds old and new tables. At 100M string
+keys without reservation, steady / peak RSS was 83.3 / 83.4 B/key for
+`StringHashSet`, 36.2 / 36.4 for `BinaryHashSet` and 45.7 / 46.1 for
+`Hash128Set` (`memory_usage()` unchanged at 24.0 / 22.8: the allocator kept the
+freed old tables resident). Pass a row-count hint to `with_capacity` when known.
+
 ### Measured streaming benchmark
 
 Run `.venv/bin/python benchmarks/streaming_uniqueness.py` after building.
@@ -415,6 +509,23 @@ s.to_list()            # Export as Python list (copies data)
 # Debug
 s._ptr()               # Memory address (for verifying zero-copy)
 ```
+
+### BinaryHashSet / Hash128Set API
+
+```python
+from polars_hashfilter import BinaryHashSet, Hash128Set
+
+s = BinaryHashSet()                      # or Hash128Set()
+s = BinaryHashSet.with_capacity(10**8)   # Pre-size the hash table
+s.insert(b"value")    # Insert raw key bytes (None = null key), True if new
+s.contains(b"value")  # Check membership of raw key bytes
+s.reserve(10**6)      # Reserve room for additional keys
+len(s); s.is_empty(); s.clear()
+s.memory_usage()      # Bytes allocated by the set (arena/table)
+```
+
+`insert`/`contains` take raw bytes, which match single String/Binary column keys;
+use expressions for other dtypes and multi-column keys.
 
 ## Zero-Copy Guarantee
 

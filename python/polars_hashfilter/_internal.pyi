@@ -1,6 +1,6 @@
 """Type stubs for the Rust extension module."""
 
-from typing import List
+from typing import List, Self
 
 __version__: str
 
@@ -79,3 +79,63 @@ class StringHashSet:
     def _id(self) -> int:
         """Return the process-local checked expression handle."""
         ...
+
+class _CompactKeySet:
+    """Shared API of the memory-compact key sets.
+
+    Keys are bytes: a single Binary/String column contributes its raw bytes;
+    other dtypes and multi-column keys are row-encoded by Polars. `None` is the
+    null key.
+    """
+
+    def __new__(cls) -> Self:
+        """Create a new empty set."""
+        ...
+
+    @classmethod
+    def with_capacity(cls, capacity: int) -> Self:
+        """Create a new set with room for `capacity` keys without rehashing."""
+        ...
+
+    def insert(self, value: bytes | None) -> bool:
+        """Insert a raw byte key. Returns True if the key was newly inserted."""
+        ...
+
+    def contains(self, value: bytes | None) -> bool:
+        """Check whether a raw byte key is in the set."""
+        ...
+
+    def reserve(self, additional: int) -> None:
+        """Reserve room for at least `additional` more keys."""
+        ...
+
+    def __len__(self) -> int:
+        """Get the number of keys in the set."""
+        ...
+
+    def is_empty(self) -> bool:
+        """Check if the set is empty."""
+        ...
+
+    def clear(self) -> None:
+        """Remove all keys and release key storage."""
+        ...
+
+    def memory_usage(self) -> int:
+        """Bytes allocated by the set's storage (excluding allocator overhead)."""
+        ...
+
+    def __repr__(self) -> str: ...
+    def _ptr(self) -> int:
+        """Get the memory address of the underlying set (for internal use)."""
+        ...
+
+    def _id(self) -> int:
+        """Return the process-local checked expression handle."""
+        ...
+
+class BinaryHashSet(_CompactKeySet):
+    """Exact, memory-compact set of byte keys stored in a paged arena."""
+
+class Hash128Set(_CompactKeySet):
+    """Set of 128-bit xxh3 hashes of byte keys (negligible false positives)."""
